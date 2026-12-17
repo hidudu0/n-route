@@ -229,7 +229,11 @@ if (rows.find(r => r[0].startsWith('N1'))?.[1]) {
     const rs = Object.values(w.riders) as any[]
     const served = rs.filter(r => r.status.tag === 'dropped')
     const noShow = rs.filter(r => r.status.tag === 'noShow').length
-    match += served.length / Math.max(1, rs.length - noShow)
+    // 포기한 호출도 분모에 넣는다. 요청 수는 core가 세지만, 실제 하차 수와 맞는지와 최소 기대치(수요 60 × 3.5시간의 70%)를 채점기가 따로 본다
+    const rep = core.nightReport(w)
+    assert(rep.served === served.length, 'nightReport.served가 실제 하차 수와 다름')
+    const requests = Math.max(rep.requests, rs.length, 0.7 * 60 * 3.5)
+    match += served.length / Math.max(1, requests - noShow)
     for (const r of served) { door += r.status.at - r.request.at; n++ }
   }
   const matchRate = match / 3, doorMin = door / Math.max(1, n)
