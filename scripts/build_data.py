@@ -451,17 +451,22 @@ def main():
         m = metro[h["dong"]]
         all_total = sum(m.values())
         assert abs(m["11000"] - seoul_total) / seoul_total < 0.02, (h["id"], m["11000"], seoul_total)  # 두 파일의 서울 거주자 합이 같아야 한다
-        pool = []
-        for gu, v in sorted(s.items(), key=lambda kv: -kv[1]):
-            far = [[round(la, 5), round(lo, 5), round(w)] for la, lo, w in by_gu.get(gu, [])
-                   if dist_m(h["center"], (la, lo)) > WALK_HOME_M]
-            pool.append({"gu": gu, "guName": gu_name[gu], "share": round(v / seoul_total, 5), "cells": far})
-        assert abs(sum(p["share"] for p in pool) - 1) < 1e-3
-        sizes[h["id"]] = dump(f"destinations.{h['id']}.json", pool)
-        # 진단: 금·토 밤에 평소(수·목 밤)보다 더 있는 사람의 구별 분포. 01~03시 체류자 대부분은 그 동네 사람이라 위 share는 그 동네 구가 크다
+        # 귀가 수요 = 금·토 밤에 평소(수·목 밤)보다 더 있는 사람. 01~03시 체류자 대부분은 그 동네 주민이라
+        # 전체 체류자 비율을 쓰면 그 동네 구가 커진다(홍대 마포 69%). 늘어난 사람이 5% 미만이면 전체 비율로 대신한다
         extra = {g: max(0.0, v / len(OD_DAYS) - base[h["dong"]][g] / len(BASELINE_OD_DAYS)) for g, v in s.items()}
         extra_total = sum(extra.values())
         extra_ratio = round(extra_total / (seoul_total / len(OD_DAYS)), 4)
+        weight, weight_total = (extra, extra_total) if extra_ratio >= 0.05 else (s, seoul_total)
+        pool = []
+        for gu, v in sorted(weight.items(), key=lambda kv: -kv[1]):
+            far = [[round(la, 5), round(lo, 5), round(w)] for la, lo, w in by_gu.get(gu, [])
+                   if dist_m(h["center"], (la, lo)) > WALK_HOME_M]
+            if v > 0 and far:
+                pool.append({"gu": gu, "guName": gu_name[gu], "share": v, "cells": far})
+        kept_total = sum(p["share"] for p in pool)
+        for p in pool:
+            p["share"] = round(p["share"] / kept_total, 5)
+        sizes[h["id"]] = dump(f"destinations.{h['id']}.json", pool)
         meta_hot[h["id"]] = {
             "dongName": dong_name.get(h["dong"], h["dong"]),
             "avgPresent": round(all_total / (len(OD_DAYS) * len(NIGHT_HOURS))),  # 6개 시각(2일 x 01·02·03시) 평균 체류 인구
@@ -504,7 +509,7 @@ def main():
         "hotspotRanking": [{"id": h["id"], "name": h["name"], "trdar": h["trdar"], "sales00_06_eok": h["sales00_06_eok"],
                             "centerStation": h["station"]} for h in hotspots],
         "destinations": {
-            "method": "OA-22851(서울 거주자 구별) 금·토 밤 01~03시 합. extraVsWeekday = 금·토 밤 일평균 − 수·목 밤(BASELINE) 일평균, 0 미만은 0 (진단용, 앱은 안 씀). 서울 밖 비율 = OA-22850 같은 시간대의 서울(11000) 외 거주지 합 / 전체",
+            "method": "OA-22851(서울 거주자 구별) 금·토 밤 01~03시 합. extraVsWeekday = 금·토 밤 일평균 − 수·목 밤(BASELINE) 일평균, 0 미만은 0 (앱 share에 씀. 5% 미만이면 전체 체류자 비율). 서울 밖 비율 = OA-22850 같은 시간대의 서울(11000) 외 거주지 합 / 전체",
             "cellsWeightDays": list(RESIDENCE_DAYS), "baselineDays": list(BASELINE_OD_DAYS), "walkHomeM": WALK_HOME_M, "minCellPop": MIN_CELL_POP,
             "perHotspot": meta_hot},
         "spots": {"osmEndpoint": osm["_endpoint"], "osmBase": osm.get("osm3s", {}).get("timestamp_osm_base"),
