@@ -17,6 +17,8 @@ export type Config = {
   maxDetourMin: number // 새 승객을 태울 때 기존 승객이 늦어져도 되는 한도
   maxRideRatio: number // 내 탑승 시간 ≤ 직행 × 이 값 + 5분
   demandPerHour: number
+  riderMaxWaitMin: number // 가짜 승객은 출발까지 이보다 오래 기다려야 하면 포기한다
+  poolPreferMin: number // 기존 운행 합류가 가장 빠른 안보다 이 분 안쪽으로 늦으면 합류를 먼저 보여 준다
   noShowRate: number
   pricing: {
     driverMultiplier: number
@@ -47,14 +49,19 @@ export const DEFAULT_CONFIG: Config = {
   maxRideRatio: 1.5, // 가정
   demandPerHour: 40, // 가정. kpi.ts가 여러 값으로 돌린다
   noShowRate: 0.05, // 가정
+  riderMaxWaitMin: 20, // 가정. 예선 KPI 평균 대기 15분 이내에 여유를 둔 값
+  poolPreferMin: 5, // 가정
   pricing: {
     driverMultiplier: 1.5, // 기사 = 같은 시간 택시로 벌 돈 × 1.5 (12/18 결정)
-    taxiRevenuePerHour: 30_000, // TODO(research): 서울 택시 심야 시간당 수입 출처 확인 후 교체
+    // 추론값 (docs/research.md 2번). 법인택시 하루 운송수입 416,616원(2025, https://www.greened.kr/news/articleView.html?idxno=355995)
+    // ÷ 2교대 하루 약 21.6시간 = 약 19,300원/시간, 심야(23~03시) 1.33배 = 약 25,600원 → 25,000원
+    taxiRevenuePerHour: 25_000,
     riderWonPerKm: 400, // 승객 = 탄 거리 비례. 10km = 4,000원 (예선 요금과 맞춤)
     roundWon: 100,
   },
   taxi: {
-    // TODO(research): 서울 택시 요금 현행값 확인
+    // 확인 (2026-10-14 수정, 2023-02 이후 동일): https://news.seoul.go.kr/traffic/archives/1659
+    // 시간요금(15.72km/h 이하 30초당 100원)은 넣지 않았다. 추정 속도 30km/h에서는 붙지 않는다
     baseWon: 4_800,
     baseKm: 1.6,
     stepWon: 100,
