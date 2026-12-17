@@ -65,11 +65,5 @@ export function spotPins(_world: World): SpotPin[] { return todo('spotPins') }
 export function vehiclePins(_world: World): VehiclePin[] { return todo('vehiclePins') }
 export function nightReport(_world: World): NightReport { return todo('nightReport') }
 
-/** 서울 택시 미터 요금 (심야할증 포함). at = 출발 시각 */
-export function taxiFare(_km: number, _min: number, _at: Min, _cfg: Config): Won { return todo('taxiFare') }
-/** 승객 요금 = 탄 거리 × km당 요금, roundWon 단위 반올림 */
-export function riderFare(_km: number, _cfg: Config): Won { return todo('riderFare') }
-/** 기사 지급액 = driverMultiplier × taxiRevenuePerHour × min/60 */
-export function driverPay(_min: number, _cfg: Config): Won { return todo('driverPay') }
-/** 운행 1건 정산. kms = 승객별 탄 거리 */
-export function settle(_tripId: string, _driverMin: number, _kms: { id: string; km: number; soloTaxiFare: Won }[], _cfg: Config): Settlement { return todo('settle') }
+// 돈 계산: taxiFare(km, min, at, cfg), riderFare(km, cfg), driverPay(min, cfg), settle(tripId, driverMin, kms, cfg)
+export { driverPay, riderFare, settle, taxiFare } from './money.ts'
