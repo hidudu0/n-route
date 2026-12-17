@@ -1,32 +1,59 @@
-# React + TypeScript + Vite
+# N-ROUTE
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+막차가 끊긴 뒤 같은 방향으로 가는 귀가객을 만남 스팟에 모아 차 한 대로 집까지 태운다. 해커톤 시연용 웹앱이다.
+이 저장소에는 화면을 뺀 부분이 있다. 배차 core, 시뮬레이터 데이터, 카카오 어댑터, KPI 리포트.
 
-Currently, two official plugins are available:
+## 실행법
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+Node 24에서 확인했다. TypeScript 파일을 `node`로 바로 실행한다.
 
-## React Compiler
-
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
-
-## Expanding the Oxlint configuration
-
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `tsrs` and editing `.oxlintrc.json`:
-
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+```bash
+npm install
+npm run dev              # 개발 서버 (Vite)
+npm test                 # 단위 테스트 (Vitest)
+npm run build            # 타입 검사 + 빌드
+node scripts/kpi.ts      # 배차 규칙·도보 한도·차량 대수별 하룻밤 결과 → docs/kpi.md
+node scripts/score.ts    # 저장소 검사표
+python3 scripts/build_data.py   # src/data/*.json 다시 만들기 (docs/data.md)
 ```
 
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
+환경 변수. 없어도 돌아간다. 키가 없으면 지도·장소 검색은 비고, 경로는 core 추정값(직선 × 1.3, 시속 30km)을 쓴다.
+
+| 변수 | 어디서 | 쓰임 |
+|---|---|---|
+| `VITE_KAKAO_JS_KEY` | 브라우저 번들 | 카카오 지도·장소 검색 (도메인에 잠긴 키) |
+| `KAKAO_REST_KEY` | 서버 (`api/route.ts`, Vercel 함수) | 카카오모빌리티 다중 경유지 길찾기. 키를 브라우저에 내보내지 않는다 |
+
+`vite dev`는 `api/`를 돌리지 않는다. 길찾기 프록시까지 띄우려면 `vercel dev`를 쓴다.
+
+## 폴더
+
+| 경로 | 내용 |
+|---|---|
+| `src/core/` | 배차·정산 core. 화면은 `src/core/index.ts`의 이름만 쓴다. 결정값은 `config.ts` 한 곳에 있다 |
+| `src/data/` | 시뮬레이터 데이터 (핫플, 목적지 분포, 만남 스팟) |
+| `src/kakao/` | 카카오 어댑터. 키나 네트워크가 없으면 core 추정값으로 대신한다 |
+| `api/route.ts` | 카카오 길찾기 프록시 |
+| `docs/` | 데이터 출처(`data.md`), 조사 결과(`research.md`), KPI 표(`kpi.md`) |
+
+## 요금 구조
+
+- 기사: 같은 시간 택시로 벌 돈 × 1.5. 택시 시간당 수입 25,000원(추론값, 근거는 `src/core/config.ts`)이라 교대 전체에 시간당 37,500원.
+- 승객: 만남 스팟에서 집까지 바로 갈 때 거리 × km당 400원, 100원 단위 반올림. 10km면 4,000원.
+- 서울시: 기사 지급액 − 승객 요금 합. 운행마다 거리 비율로 나눠 승객 1명당 지원금을 낸다.
+
+## 데이터 출처와 수집 기간
+
+서울 열린데이터광장(https://data.seoul.go.kr) 데이터 6개와 OpenStreetMap을 쓴다. 만든 방법과 한계는 `docs/data.md`에 있다.
+
+| 데이터셋 | 출처 | 수집 기간 | 쓰임 |
+|---|---|---|---|
+| 서울시 상권분석서비스(추정매출-상권) OA-15572 | 서울 열린데이터광장, 서울신용보증재단 | 2026년 2분기 | 핫플 순위 (00~06시 매출) |
+| 서울시 상권분석서비스(영역-상권) OA-15560 | 서울 열린데이터광장, 서울신용보증재단 | 2026-12-18 조회 (분기 갱신) | 상권 중심 좌표, 구 이름 |
+| 행정동별 서울시 관내이동 생활인구(250m) OA-22851 | 서울 열린데이터광장, 서울특별시·KT | 2026-11-21, 11-22 01~03시. 비교용 11-18, 11-19 | 목적지 구 비율 |
+| 행정동별 서울시 대도시권 생활인구(250m) OA-22850 | 서울 열린데이터광장, 서울특별시·KT | 2026-11-21, 11-22 01~03시 | 서울 밖 거주자 비율 |
+| [내국인] 서울 생활인구(250m) OA-22784 | 서울 열린데이터광장, 서울특별시·KT | 2026-11-17, 18, 19, 24, 25 01~03시 | 목적지 250m 격자 (집 분포) |
+| 서울시 안심귀갓길 안전시설물 OA-21696 | 서울 열린데이터광장, 서울특별시 | 기준일 2022-11-09 (갱신 2023-04-21) | 만남 스팟 안전 태그 |
+| OpenStreetMap (Overpass API) | OpenStreetMap 기여자, ODbL | 2026-12-18 조회 | 만남 스팟 후보, 핫플 중심(지하철역) |
+
+11-21(토)·11-22(일) 01~03시는 금·토요일 밤이다. 지도 데이터 저작자 표시: © OpenStreetMap contributors.
