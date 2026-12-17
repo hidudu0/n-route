@@ -1,0 +1,9 @@
+{
+  "name": "N-ROUTE 심야 합승",
+  "short_name": "N-ROUTE",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#FFFFFF",
+  "theme_color": "#FFFFFF",
+  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+}
