@@ -4,7 +4,7 @@
 # 점수가 오르면 커밋, 아니면 되돌린다. 5회 연속 기각이면 멈춘다.
 # 주의: --dangerously-skip-permissions는 확인 없이 파일을 고치고 명령을 실행한다. git으로 되돌릴 수 있는 이 폴더에서만 쓴다.
 set -u
-cd "${0:A:h}/.."
+cd "${APP:-${0:A:h}/..}"
 MAX=${1:-20}; HOURS=${2:-3}
 LOOP=docs/loop; mkdir -p $LOOP/logs; touch $LOOP/notes.md
 PROTECT=(scripts/score.ts scripts/loop.sh scripts/loop-prompt.md src/core/types.ts)
