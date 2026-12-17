@@ -2,8 +2,9 @@
 // 구현은 같은 폴더의 다른 파일에 두고 여기서 다시 내보낸다. 이름과 시그니처는 바꾸지 않는다.
 import type { Config } from './config.ts'
 import type {
-  DestinationPool, Hotspot, LatLng, Min, MyView, Place, Rider, Settlement, Spot, Trip, Won,
+  DestinationPool, Hotspot, LatLng, Min, Place, Rider, Settlement, Spot, Trip, Won,
 } from './types.ts'
+import type { Sim } from './world.ts'
 
 export type * from './types.ts'
 export { DEFAULT_CONFIG, SEATS } from './config.ts'
@@ -18,6 +19,8 @@ export type World = {
   riders: Record<string, Rider>
   trips: Record<string, Trip>
   ledger: Settlement[]
+  destinations: DestinationPool // 가짜 승객 목적지 분포 (바뀌지 않아 복사하지 않는다)
+  sim: Sim // 구현 내부 상태 (차, 운행 진행, 난수, 내 화면 흐름). 화면은 selector만 쓴다
 }
 
 export type Action =
@@ -56,14 +59,10 @@ export type NightReport = {
   subsidyPerRider: Won
 }
 
-const todo = (name: string): never => { throw new Error(`not implemented: ${name}`) }
-
-export function createWorld(_init: WorldInit): World { return todo('createWorld') }
-export function reduce(_world: World, _action: Action): World { return todo('reduce') }
-export function myView(_world: World): MyView { return todo('myView') }
-export function spotPins(_world: World): SpotPin[] { return todo('spotPins') }
-export function vehiclePins(_world: World): VehiclePin[] { return todo('vehiclePins') }
-export function nightReport(_world: World): NightReport { return todo('nightReport') }
+// createWorld(init): World, reduce(world, action): World
+export { createWorld, reduce } from './world.ts'
+// myView(world): MyView, spotPins(world): SpotPin[], vehiclePins(world): VehiclePin[], nightReport(world): NightReport
+export { myView, nightReport, spotPins, vehiclePins } from './view.ts'
 
 // 돈 계산: taxiFare(km, min, at, cfg), riderFare(km, cfg), driverPay(min, cfg), settle(tripId, driverMin, kms, cfg)
 export { driverPay, riderFare, settle, taxiFare } from './money.ts'
