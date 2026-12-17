@@ -1,5 +1,16 @@
 import { describe, expect, it } from 'vitest'
-import { DEFAULT_CONFIG as cfg, driverPay, riderFare, settle, taxiFare } from './index.ts'
+import { DEFAULT_CONFIG, driverPay, riderFare, settle, taxiFare } from './index.ts'
+import type { Config } from './index.ts'
+
+// 이 파일의 숫자는 여기 적은 값으로만 나온다. DEFAULT_CONFIG의 요금을 바꿔도 깨지지 않는다.
+const cfg: Config = {
+  ...DEFAULT_CONFIG,
+  pricing: { driverMultiplier: 1.5, taxiRevenuePerHour: 30_000, riderWonPerKm: 400, roundWon: 100 },
+  taxi: {
+    baseWon: 4_800, baseKm: 1.6, stepWon: 100, stepM: 131,
+    night: [{ from: -120, to: -60, rate: 0.2 }, { from: -60, to: 120, rate: 0.4 }, { from: 120, to: 240, rate: 0.2 }],
+  },
+}
 
 describe('money', () => {
   it('driverPay: 1.5 × 30,000원/h', () => {

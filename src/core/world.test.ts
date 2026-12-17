@@ -3,6 +3,7 @@ import {
   createWorld, driverPay, myView, nightReport, reduce, riderFare, SEATS, spotPins, taxiFare, vehiclePins, DEFAULT_CONFIG,
 } from './index.ts'
 import type { Action, Config, DestinationPool, Hotspot, LatLng, Min, Place, Spot, World } from './index.ts'
+import { driveKm, offsetM } from './geo.ts'
 
 // 같은 경도 위의 점은 haversine 거리가 위도 차이 × 111.195km
 const M_PER_DEG = (6371.0088 * 1000 * Math.PI) / 180
@@ -218,17 +219,124 @@ describe('shared trips', () => {
   })
 
   it('a trip I cannot walk to before boarding starts is not offered', () => {
-    const atA = (w: World) => spotPins(w).filter((p) => p.spot.id === 'A' && p.departAt === 90).map((p) => p.tripId)
-    const offered = (w: World) => {
-      const v = myView(act(w, search(C, { name: '집', pos: north(4000) })))
+    const open = (w: World) => spotPins(w).filter((p) => p.departAt === 90)
+    // 그 운행의 스팟에서 남쪽으로 200m (걷기 3.2분) 떨어진 곳에서 부른다. 어느 스팟에 운행이 열렸는지는 상관없다
+    const offered = (w: World, pin: ReturnType<typeof spotPins>[number]) => {
+      const origin = { lat: pin.spot.pos.lat - 200 / M_PER_DEG, lng: pin.spot.pos.lng }
+      const v = myView(act(w, search(origin, { name: '집', pos: north(4000) })))
       return v.tag === 'choosing' ? v.options.map((o) => o.tripId) : []
     }
     const early = tickTo(crowd('van', 60), 86) // 86 + 3.2분 걷기 < 90
-    expect(atA(early).length).toBeGreaterThan(0)
-    expect(offered(early)).toEqual(expect.arrayContaining(atA(early)))
+    const [pin] = open(early)
+    expect(pin).toBeDefined()
+    expect(offered(early, pin)).toContain(pin.tripId)
     const late = tickTo(early, 87.5) // 87.5 + 3.2분 > 90
-    expect(atA(late).length).toBeGreaterThan(0)
-    for (const id of atA(late)) expect(offered(late)).not.toContain(id)
+    expect(open(late).map((p) => p.tripId)).toContain(pin.tripId)
+    expect(offered(late, pin)).not.toContain(pin.tripId)
+  })
+})
+
+describe('the quote is the price', () => {
+  // 나는 정북 5km 집. 가짜 승객들은 동쪽 3km·북쪽 2.5km 동네로 가서, 그들이 합류하면 내 길이 돌아간다.
+  const off: DestinationPool = [{ gu: '11440', guName: '마포구', share: 1, cells: [[offsetM(C, 3000, 2500).lat, offsetM(C, 3000, 2500).lng, 1]] }]
+  const config: Partial<Config> = { demandPerHour: 120, noShowRate: 0, maxDetourMin: 15, dispatch: { kind: 'fixedSlot', everyMin: 15 } }
+
+  it('fare and km on the receipt equal the quote, even when others join and my route gets longer', () => {
+    let w = createWorld({ seed: 7, startAt: 60, hotspot, spots, destinations: off, config })
+    w = act(w, search())
+    const v = myView(w)
+    if (v.tag !== 'choosing') throw new Error(v.tag)
+    const quote = v.options[0]
+    expect(quote.tripId).toBeNull()
+    expect(quote.km).toBeCloseTo(driveKm(spots[0].pos, home.pos, w.config), 9) // 직행 거리
+    expect(quote.fare).toBe(riderFare(quote.km, w.config))
+
+    w = act(w, reserve(0))
+    for (let i = 0; i < 90 && myView(w).tag !== 'arrived'; i++) {
+      w = reduce(w, { type: 'tick', dtMin: 0.5 })
+      if (myView(w).tag === 'boarding') w = act(w, { type: 'board' })
+    }
+    const done = myView(w)
+    if (done.tag !== 'arrived') throw new Error(done.tag)
+    const me = Object.values(w.riders).find((r) => r.isMe)!
+    const trip = w.trips[(me.status as { tripId: string }).tripId]
+    expect(trip.riderIds.length).toBeGreaterThan(1) // 정말 합류가 있었다
+    const arrivedAt = (me.status as { at: Min }).at
+    expect(arrivedAt).toBeGreaterThan(quote.arriveAt + 1) // 정말 돌아갔다
+    expect(arrivedAt).toBeLessThanOrEqual(quote.arriveAt + w.config.maxDetourMin + 1e-9)
+    expect(done.receipt.km).toBeCloseTo(quote.km, 9)
+    expect(done.receipt.fare).toBe(quote.fare)
+  })
+
+  it('every rider on a trip pays for the direct km to their own home', () => {
+    let w = createWorld({ seed: 7, startAt: 60, hotspot, spots, destinations: off, config })
+    w = tickTo(w, 200)
+    expect(w.ledger.length).toBeGreaterThan(0)
+    for (const s of w.ledger) {
+      for (const r of s.riders) {
+        const q = w.riders[r.id].request
+        const spot = w.trips[s.tripId].spot
+        expect(r.km).toBeCloseTo(driveKm(spot.pos, q.dest.pos, w.config), 9)
+        expect(r.fare).toBe(riderFare(r.km, w.config))
+      }
+    }
+  })
+})
+
+describe('pooling and giving up', () => {
+  const everyHour: Partial<Config> = { dispatch: { kind: 'fixedSlot', everyMin: 60 } } // 다음 출발이 한 시간 뒤
+
+  it('a fake rider whose first option boards later than riderMaxWaitMin reserves nothing, but still counts as a request', () => {
+    let w = make({ ...everyHour, demandPerHour: 60 }, true)
+    w = tickTo(w, 99) // 가장 이른 출발 120 > 99 + 20
+    expect(w.sim.requests).toBeGreaterThan(20)
+    expect(Object.keys(w.riders)).toEqual([])
+    expect(Object.keys(w.trips)).toEqual([])
+    expect(nightReport(w)).toMatchObject({ requests: w.sim.requests, served: 0, matchRate: 0 })
+    w = tickTo(w, 105) // 120 ≤ 105 + 20이 되면 예약한다
+    expect(Object.keys(w.riders).length).toBeGreaterThan(0)
+  })
+
+  it('riderMaxWaitMin is the limit: 61 minutes of patience books the same night', () => {
+    const w = tickTo(make({ ...everyHour, demandPerHour: 60, riderMaxWaitMin: 61 }, true), 70)
+    expect(Object.keys(w.riders).length).toBeGreaterThan(0)
+  })
+
+  it('my own search shows an option however late it is', () => {
+    const w = act(make(everyHour), search())
+    expect(myView(w)).toMatchObject({ tag: 'choosing', options: [{ departAt: 120 }] })
+  })
+
+  // 가짜 승객으로 열린 운행이 있는 밤. 그 운행의 스팟에서, 그들의 집보다 동쪽으로 1.5km 더 간 곳이 집인 사람이 부른다.
+  const pooledNight = () => {
+    const sameWay: DestinationPool = [{ gu: '11440', guName: '마포구', share: 1, cells: [[north(4000).lat, C.lng, 1]] }]
+    const w = tickTo(createWorld({
+      seed: 3, startAt: 60, hotspot, spots, destinations: sameWay,
+      config: { demandPerHour: 60, maxDetourMin: 5, dispatch: { kind: 'fixedSlot', everyMin: 30 } }, // 5분이면 앞사람들을 늦추며 먼저 내릴 수 없다
+    }), 86)
+    const [pin] = spotPins(w)
+    const farEast: Place = { name: '집', pos: offsetM(north(4000), 1500, 0) }
+    const options = (poolPreferMin: number) => {
+      const v = myView(reduce({ ...w, config: { ...w.config, poolPreferMin } }, { type: 'search', origin: pin.spot.pos, dest: farEast }))
+      if (v.tag !== 'choosing') throw new Error(v.tag)
+      return v.options
+    }
+    return { pin, options }
+  }
+
+  it('an option that joins a trip goes first when it arrives within poolPreferMin of the fastest', () => {
+    const { pin, options } = pooledNight()
+    const plain = options(-1) // 선호 끔: 도착이 이른 순
+    expect(plain[0].tripId).toBeNull()
+    const pooled = plain.find((o) => o.tripId === pin.tripId)!
+    const lag = pooled.arriveAt - plain[0].arriveAt
+    expect(lag).toBeGreaterThan(1) // 합류 쪽이 정말 더 늦다
+    expect(lag).toBeLessThan(5)
+
+    expect(options(5)[0].tripId).toBe(pin.tripId)
+    expect(options(lag + 0.01)[0].tripId).toBe(pin.tripId)
+    expect(options(lag - 0.01)[0].tripId).toBeNull() // 한계 밖이면 그대로
+    expect(options(5).map((o) => o.tripId).sort()).toEqual(plain.map((o) => o.tripId).sort()) // 순서만 바뀐다
   })
 })
 
@@ -287,6 +395,27 @@ describe('a full night', () => {
       expect(rep.served + rep.noShows).toBeLessThanOrEqual(rep.requests)
       expect(rep.noShows).toBeGreaterThan(0)
       expect(rep.avgWalkMin).toBeLessThanOrEqual(w.config.maxWalkMin)
+    })
+  }
+})
+
+describe('delay limit against the quote', () => {
+  for (const dispatch of [{ kind: 'fixedSlot', everyMin: 10 }, { kind: 'whenFull', minRiders: 4, maxWaitMin: 10 }] as const) {
+    it(`nobody arrives later than their own quote + maxDetourMin (${dispatch.kind}, seeds 1-3, 3 vans)`, () => {
+      let late = 0 // 견적보다 1분 넘게 늦은 승객 = 한도가 실제로 쓰였다
+      let joined = 0
+      for (const seed of [1, 2, 3]) {
+        const w = fullNight(seed, { demandPerHour: 60, dispatch })
+        for (const [id, r] of Object.entries(w.riders)) {
+          if (r.status.tag !== 'dropped') continue
+          const over = r.status.at - w.sim.quotes[id]
+          expect(over).toBeLessThanOrEqual(w.config.maxDetourMin + 1e-9)
+          if (over > 1) late++
+        }
+        joined += w.ledger.filter((s) => s.riders.length > 1).length
+      }
+      expect(joined).toBeGreaterThan(0)
+      expect(late).toBeGreaterThan(0)
     })
   }
 })

@@ -1,5 +1,5 @@
 import { DEFAULT_CONFIG } from './config.ts'
-import { cumKm, driveKm, driveMin, lerp, offsetM } from './geo.ts'
+import { driveKm, driveMin, lerp, offsetM } from './geo.ts'
 import type { Action, World, WorldInit } from './index.ts'
 import { settle, taxiFare } from './money.ts'
 import { plan, startOf, type Plan } from './plan.ts'
@@ -30,6 +30,7 @@ export type Sim = {
   rng: number // mulberry32 상태
   nextArrivalAt: Min // 다음 가짜 승객. 없으면 Infinity
   seq: number
+  quotes: Record<string, Min> // 승객별 집 도착 견적. 예약할 때 정하고 바꾸지 않는다. 합승 한도의 기준
   requests: number // 가짜 승객 호출 + 내 예약
   vehicles: Record<string, Vehicle>
   runs: Record<string, TripRun>
@@ -54,7 +55,7 @@ export function createWorld(init: WorldInit): World {
   const w: World = {
     now: init.startAt, config, hotspot: init.hotspot, spots: init.spots, destinations: init.destinations,
     riders: {}, trips: {}, ledger: [],
-    sim: { startAt: init.startAt, rng: init.seed | 0, nextArrivalAt: Infinity, seq: 0, requests: 0, vehicles, runs: {}, me: { tag: 'idle' } },
+    sim: { startAt: init.startAt, rng: init.seed | 0, nextArrivalAt: Infinity, seq: 0, quotes: {}, requests: 0, vehicles, runs: {}, me: { tag: 'idle' } },
   }
   if (init.fakeRiders !== false && init.destinations.length > 0 && config.demandPerHour > 0) {
     w.sim.nextArrivalAt = init.startAt + arrivalGap(w)
@@ -195,10 +196,10 @@ function depart(w: World, trip: Trip): void {
   v.legs.push(...legs)
   v.freeAt = legs[legs.length - 1].t1
 
-  const km = cumKm(trip.spot.pos, path.slice(1, -1), cfg)
+  // 요금과 분담은 집까지 직선 거리 기준이라 견적과 영수증이 같다
   const settlement = settle(trip.id, v.freeAt - t, trip.dropOrder.map((id, i) => {
-    const soloKm = driveKm(trip.spot.pos, path[i + 1], cfg)
-    return { id, km: km[i], soloTaxiFare: taxiFare(soloKm, driveMin(soloKm, cfg), t, cfg) }
+    const km = driveKm(trip.spot.pos, path[i + 1], cfg)
+    return { id, km, soloTaxiFare: taxiFare(km, driveMin(km, cfg), t, cfg) }
   }), cfg)
   trip.departed = true
   w.sim.runs[trip.id] = {
@@ -255,7 +256,8 @@ function pickWeighted<T>(w: World, items: T[], weight: (x: T) => number): T | un
   return items.at(-1)
 }
 
-/** 가짜 승객 1명: 핫플 반경 안 아무 데서 호출, 구 → 격자 → 125m 흔들기로 집을 뽑고, 제일 좋은 제안을 예약한다. */
+/** 가짜 승객 1명: 핫플 반경 안 아무 데서 호출, 구 → 격자 → 125m 흔들기로 집을 뽑고, 첫 제안을 예약한다.
+ *  첫 제안이 riderMaxWaitMin보다 늦게 타게 되면 포기한다 (호출은 셈에 남고 예약은 없다). */
 function spawn(w: World): void {
   w.sim.nextArrivalAt = w.now + arrivalGap(w)
   const gu = pickWeighted(w, w.destinations, (g) => g.share)
@@ -267,7 +269,7 @@ function spawn(w: World): void {
   const origin = offsetM(w.hotspot.center, r * Math.cos(a), r * Math.sin(a))
   const dest = { name: `${gu.guName} 주택가`, pos: offsetM({ lat: cell[0], lng: cell[1] }, (rand(w) * 2 - 1) * 125, (rand(w) * 2 - 1) * 125) }
   const best = plan(w, origin, dest)[0]
-  if (best) book(w, origin, dest, false, best)
+  if (best && best.proposal.departAt <= w.now + w.config.riderMaxWaitMin) book(w, origin, dest, false, best)
 }
 
 /** 예약. 새 운행이면 만들고 차를 스팟으로 보낸다. 돌려주는 값은 새 승객 id */
@@ -285,6 +287,7 @@ function book(w: World, origin: LatLng, dest: Place, isMe: boolean, p: Plan): st
   }
   const id = nextId(w, 'r')
   w.riders[id] = { request: { id, origin, dest, at: w.now }, status: { tag: 'reserved', tripId }, isMe }
+  w.sim.quotes[id] = o.arriveAt
   const trip = w.trips[tripId]
   trip.riderIds.push(id)
   trip.dropOrder.splice(p.insertAt, 0, id)

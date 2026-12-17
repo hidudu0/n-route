@@ -34,7 +34,7 @@ function apportion(total: number, weights: number[]): number[] {
   return out
 }
 
-/** 운행 1건 정산. kms = 승객별 탄 거리.
+/** 운행 1건 정산. kms = 승객별 요금 기준 거리 (스팟에서 집까지 직선).
  *  costShare_i = driverPay × km_i / Σkm (합이 driverPay와 정확히 같게), subsidy_i = costShare_i − fare_i */
 export function settle(
   tripId: string,

@@ -32,12 +32,14 @@ export function startOf(w: World, trip: Trip): Min {
   return run.phase === 'boarding' ? run.startedAt : run.departedAt
 }
 
-/** dest를 하차 순서에 끼울 가장 싼 자리 (핫플 복귀까지 총 km 최소).
- *  기존 승객이 maxDetourMin 넘게 늦어지거나 내 탑승이 직행 × maxRideRatio + 5분을 넘는 자리는 뺀다. */
-function cheapestInsert(w: World, trip: Trip, dest: LatLng): { at: number; km: number } | null {
+/** dest를 하차 순서에 끼울 가장 싼 자리 (핫플 복귀까지 총 km 최소). start = 내가 합류한 뒤의 탑승 시작 시각.
+ *  기존 승객 중 한 명이라도 예약 때 받은 도착 견적 + maxDetourMin을 넘겨 늦어지거나,
+ *  내 탑승이 직행 × maxRideRatio + 5분을 넘는 자리는 뺀다. 늦어짐은 합승이 쌓여도 견적 기준으로 센다.
+ *  차는 안 탄 사람이 있으면 boardingGraceMin만큼 더 기다렸다 떠나므로, 그 시간을 넣고 견적과 견준다. */
+function cheapestInsert(w: World, trip: Trip, dest: LatLng, start: Min): { at: number; km: number } | null {
   const cfg = w.config
   const stops = trip.dropOrder.map((id) => w.riders[id].request.dest.pos)
-  const before = cumKm(trip.spot.pos, stops, cfg)
+  const leaveBy = start + cfg.boardingGraceMin
   const maxRide = driveMin(driveKm(trip.spot.pos, dest, cfg), cfg) * cfg.maxRideRatio + 5
   let best: { at: number; km: number } | null = null
   let bestKm = Infinity
@@ -45,7 +47,7 @@ function cheapestInsert(w: World, trip: Trip, dest: LatLng): { at: number; km: n
     const route = stops.toSpliced(k, 0, dest)
     const after = cumKm(trip.spot.pos, route, cfg)
     if (driveMin(after[k], cfg) > maxRide) continue
-    if (before.some((km, j) => j >= k && driveMin(after[j + 1] - km, cfg) > cfg.maxDetourMin)) continue
+    if (trip.dropOrder.some((id, j) => leaveBy + driveMin(after[j < k ? j : j + 1], cfg) > w.sim.quotes[id] + cfg.maxDetourMin)) continue
     const total = after[stops.length] + driveKm(route[stops.length], w.hotspot.center, cfg)
     if (total < bestKm) [best, bestKm] = [{ at: k, km: after[k] }, total]
   }
@@ -82,21 +84,21 @@ function newTrip(w: World, origin: LatLng) {
   return { spot, walk, vehicleId, atSpot, departAt }
 }
 
-/** origin에서 dest로 가는 사람이 지금 고를 수 있는 운행 전부. 집 도착이 이른 순 */
+/** origin에서 dest로 가는 사람이 지금 고를 수 있는 운행 전부. 집 도착이 이른 순 (합승 안이 거의 같게 빠르면 그 안이 먼저) */
 export function plan(w: World, origin: LatLng, dest: Place): Plan[] {
   const cfg = w.config
   const seats = SEATS[cfg.vehicleKind]
   const needed = cfg.dispatch.kind === 'whenFull' ? { needed: cfg.dispatch.minRiders } : {}
   const plans: Plan[] = []
-  const offer = (o: { tripId: string | null; spot: Spot; walk: number; joined: number; start: Min; km: number } & Omit<Plan, 'proposal'>) => {
-    const rideMin = driveMin(o.km, cfg)
-    const soloKm = driveKm(o.spot.pos, dest.pos, cfg)
+  const offer = (o: { tripId: string | null; spot: Spot; walk: number; joined: number; start: Min; routeKm: number } & Omit<Plan, 'proposal'>) => {
+    const rideMin = driveMin(o.routeKm, cfg) // 도착 시각은 차가 실제로 도는 길로 센다
+    const km = driveKm(o.spot.pos, dest.pos, cfg) // 요금과 정산은 집까지 직선 거리. 합승해도 오르지 않는다
     plans.push({
       insertAt: o.insertAt, vehicleId: o.vehicleId, tripDepartAt: o.tripDepartAt,
       proposal: {
         tripId: o.tripId, spot: o.spot, walkMin: o.walk, departAt: o.start, joined: o.joined, seats, ...needed,
-        rideMin, arriveAt: o.start + rideMin, km: o.km, fare: riderFare(o.km, cfg),
-        soloTaxiFare: taxiFare(soloKm, driveMin(soloKm, cfg), o.start, cfg),
+        rideMin, arriveAt: o.start + rideMin, km, fare: riderFare(km, cfg),
+        soloTaxiFare: taxiFare(km, driveMin(km, cfg), o.start, cfg),
       },
     })
   }
@@ -106,11 +108,11 @@ export function plan(w: World, origin: LatLng, dest: Place): Plan[] {
     if (run.phase !== 'waiting' || trip.riderIds.length >= seats) continue
     const walk = walkMin(origin, trip.spot.pos, cfg)
     if (walk > cfg.maxWalkMin || w.now + walk > startOf(w, trip)) continue
-    const fit = cheapestInsert(w, trip, dest.pos)
-    if (!fit) continue
     const start = boardStart(cfg, trip.departAt, run.vehicleAtSpot, [...walkers(w, trip), { at: w.now, walk }])
+    const fit = cheapestInsert(w, trip, dest.pos, start)
+    if (!fit) continue
     offer({
-      tripId: trip.id, spot: trip.spot, walk, joined: trip.riderIds.length, start, km: fit.km,
+      tripId: trip.id, spot: trip.spot, walk, joined: trip.riderIds.length, start, routeKm: fit.km,
       insertAt: fit.at, vehicleId: trip.vehicleId, tripDepartAt: trip.departAt,
     })
   }
@@ -119,10 +121,14 @@ export function plan(w: World, origin: LatLng, dest: Place): Plan[] {
   if (fresh) {
     const start = boardStart(cfg, fresh.departAt, fresh.atSpot, [{ at: w.now, walk: fresh.walk }])
     offer({
-      tripId: null, spot: fresh.spot, walk: fresh.walk, joined: 0, start, km: driveKm(fresh.spot.pos, dest.pos, cfg),
+      tripId: null, spot: fresh.spot, walk: fresh.walk, joined: 0, start, routeKm: driveKm(fresh.spot.pos, dest.pos, cfg),
       insertAt: 0, vehicleId: fresh.vehicleId, tripDepartAt: fresh.departAt,
     })
   }
 
-  return plans.sort((a, b) => a.proposal.arriveAt - b.proposal.arriveAt || a.proposal.walkMin - b.proposal.walkMin)
+  plans.sort((a, b) => a.proposal.arriveAt - b.proposal.arriveAt || a.proposal.walkMin - b.proposal.walkMin)
+  // 기존 운행에 합류하는 안이 가장 빠른 안보다 poolPreferMin 안쪽으로만 늦으면 맨 앞으로. 가짜 승객은 첫 안을 잡으므로 합승이 늘고 차가 빈다.
+  const pooled = plans.findIndex((p) => p.proposal.tripId !== null)
+  if (pooled > 0 && plans[pooled].proposal.arriveAt <= plans[0].proposal.arriveAt + cfg.poolPreferMin) plans.unshift(...plans.splice(pooled, 1))
+  return plans
 }

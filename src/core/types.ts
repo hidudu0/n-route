@@ -62,7 +62,7 @@ export type Proposal = {
   needed?: number // whenFull 규칙일 때만
   rideMin: number
   arriveAt: Min // 집 도착 예정
-  km: number // 내가 차에 타는 거리
+  km: number // 스팟에서 집까지 직선(도로 추정) 거리. 요금·영수증 기준이라 예약 뒤에도 안 바뀐다
   fare: Won
   soloTaxiFare: Won
 }
@@ -72,7 +72,7 @@ export type Receipt = { km: number; fare: Won; costShare: Won; subsidy: Won; sol
 
 /** 운행 1건 정산.
  *  driverPay = 기사 배수(1.5) × 같은 시간 택시 시간당 수입 × driverMin/60
- *  fare_i = 승객별 탄 거리 × km당 요금 (거리 비례)
+ *  fare_i = 승객별 집까지 직선(도로 추정) 거리 × km당 요금. 예약할 때 견적과 같다
  *  costShare_i = driverPay × km_i / Σkm,  subsidy_i = costShare_i − fare_i
  *  driverPay = Σfare + subsidyTotal 이 항상 성립한다 (음수 subsidy = 남는 돈) */
 export type Settlement = {
