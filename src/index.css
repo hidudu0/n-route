@@ -3,7 +3,7 @@
   --navy: #0d0b33;
   --bg: #ffffff;
   --text: #111111;
-  font-family: 'Pretendard Variable', Pretendard, -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  font-family: 'Wanted Sans Variable', 'Wanted Sans', -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
   color: var(--text);
   background: var(--navy);
   -webkit-font-smoothing: antialiased;

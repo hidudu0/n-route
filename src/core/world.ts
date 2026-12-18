@@ -1,18 +1,18 @@
 import { DEFAULT_CONFIG } from './config.ts'
 import { driveKm, driveMin, lerp, offsetM } from './geo.ts'
 import type { Action, World, WorldInit } from './index.ts'
-import { settle, taxiFare } from './money.ts'
-import { plan, startOf, type Plan } from './plan.ts'
+import { cancelFee, settle, taxiFare } from './money.ts'
+import { closeAt, plan, startOf, walkers, type Plan } from './plan.ts'
 import type { LatLng, Min, Place, Proposal, Settlement, Trip } from './types.ts'
 
 /** 차가 한 구간을 직선으로 달린다. 화면의 차 위치는 이걸 보간한다. */
 export type Leg = { from: LatLng; to: LatLng; t0: Min; t1: Min; tripId: string }
 /** freeAt = 핫플 중심에 돌아와 비는 시각 */
-export type Vehicle = { id: string; legs: Leg[]; freeAt: Min }
+export type Vehicle = { id: string; plate: string; driver: string; legs: Leg[]; freeAt: Min }
 
 /** 운행 진행 단계. Trip은 공개 타입이라 진행 상태는 여기 둔다. */
 export type TripRun =
-  | { phase: 'waiting'; vehicleAtSpot: Min }
+  | { phase: 'waiting'; vehicleAtSpot: Min; gathered: boolean; retryAt?: Min } // vehicleAtSpot = 차가 안 붙었으면 견적. retryAt = 빈 차가 없어 다시 볼 시각 // gathered = 모으기 끝남 (gather 규칙이 아니면 처음부터 true)
   | { phase: 'boarding'; startedAt: Min; deadline: Min }
   | { phase: 'riding'; departedAt: Min; drops: { riderId: string; at: Min }[]; next: number; settlement: Settlement }
   | { phase: 'done'; departedAt: Min }
@@ -21,7 +21,7 @@ type Riding = Extract<TripRun, { phase: 'riding' }>
 /** 내 화면 흐름. 예약한 뒤의 상태는 내 Rider의 status가 들고 있다. */
 export type MeStep =
   | { tag: 'idle' }
-  | { tag: 'choosing'; origin: LatLng; dest: Place; options: Proposal[] }
+  | { tag: 'quote'; origin: LatLng; dest: Place; options: Proposal[] }
   | { tag: 'rider'; riderId: string }
   | { tag: 'blocked' }
 
@@ -31,10 +31,13 @@ export type Sim = {
   nextArrivalAt: Min // 다음 가짜 승객. 없으면 Infinity
   seq: number
   quotes: Record<string, Min> // 승객별 집 도착 견적. 예약할 때 정하고 바꾸지 않는다. 합승 한도의 기준
+  fares: Record<string, number> // 승객별 요금 견적. 취소·노쇼 수수료 기준
   requests: number // 가짜 승객 호출 + 내 예약
   vehicles: Record<string, Vehicle>
   runs: Record<string, TripRun>
   me: MeStep
+  companions: number
+  scripted: { at: Min; origin: LatLng; dest: Place; tripId: string }[] // 데모 동행 승객 도착 예정 (시각 순)
 }
 
 /** mulberry32. 상태는 World 안에 있어 같은 seed면 같은 밤이 나온다. */
@@ -48,14 +51,21 @@ function rand(w: World): number {
 const nextId = (w: World, prefix: string) => `${prefix}${++w.sim.seq}`
 const arrivalGap = (w: World) => (-Math.log(1 - rand(w)) * 60) / w.config.demandPerHour
 
+const DRIVERS = ['박', '김', '이', '최', '정', '강', '조', '윤']
+
 export function createWorld(init: WorldInit): World {
   const config = { ...DEFAULT_CONFIG, ...init.config }
   const vehicles: Record<string, Vehicle> = {}
-  for (let i = 1; i <= config.fleetSize; i++) vehicles[`v${i}`] = { id: `v${i}`, legs: [], freeAt: init.startAt }
+  for (let i = 1; i <= config.fleetSize; i++) {
+    // 데모용 예시 번호판·기사 이름 (실제 아님)
+    const plate = `서울 70바 ${String(1234 + i * 1111).slice(-4)}`
+    const driver = `${DRIVERS[(i - 1) % DRIVERS.length]}○○ 기사님`
+    vehicles[`v${i}`] = { id: `v${i}`, plate, driver, legs: [], freeAt: init.startAt }
+  }
   const w: World = {
     now: init.startAt, config, hotspot: init.hotspot, spots: init.spots, destinations: init.destinations,
     riders: {}, trips: {}, ledger: [],
-    sim: { startAt: init.startAt, rng: init.seed | 0, nextArrivalAt: Infinity, seq: 0, quotes: {}, requests: 0, vehicles, runs: {}, me: { tag: 'idle' } },
+    sim: { startAt: init.startAt, rng: init.seed | 0, nextArrivalAt: Infinity, seq: 0, quotes: {}, fares: {}, requests: 0, vehicles, runs: {}, me: { tag: 'idle' }, companions: init.companions ?? 0, scripted: [] },
   }
   if (init.fakeRiders !== false && init.destinations.length > 0 && config.demandPerHour > 0) {
     w.sim.nextArrivalAt = init.startAt + arrivalGap(w)
@@ -85,12 +95,12 @@ function act(w: World, a: Action): void {
       const noShows = Object.values(w.riders).filter((r) => r.isMe && r.status.tag === 'noShow').length
       w.sim.me = noShows >= w.config.maxNoShows
         ? { tag: 'blocked' }
-        : { tag: 'choosing', origin: a.origin, dest: a.dest, options: plan(w, a.origin, a.dest).slice(0, 3).map((p) => p.proposal) }
+        : { tag: 'quote', origin: a.origin, dest: a.dest, options: plan(w, a.origin, a.dest).slice(0, 3).map((p) => p.proposal) }
       return
     }
     case 'reserve': {
-      if (me.tag !== 'choosing') return
-      const chosen = me.options[a.optionIndex]
+      if (me.tag !== 'quote') return
+      const chosen = me.options[a.optionIndex ?? 0]
       if (!chosen) return
       // 제안을 본 뒤 시간이 흘렀을 수 있어 지금 기준으로 다시 계산한다. 그 운행이 더는 안 되면 제안만 새로 고친다.
       const plans = plan(w, me.origin, me.dest)
@@ -100,20 +110,22 @@ function act(w: World, a: Action): void {
         return
       }
       w.sim.requests++
-      w.sim.me = { tag: 'rider', riderId: book(w, me.origin, me.dest, true, p) }
+      const riderId = book(w, me.origin, me.dest, true, p)
+      w.sim.me = { tag: 'rider', riderId }
+      scheduleCompanions(w, w.riders[riderId])
       return
     }
     case 'board':
       if (mine?.status.tag === 'boarding') mine.status = { tag: 'onboard', tripId: mine.status.tripId }
       return
     case 'cancel': {
-      if (me.tag === 'choosing') {
+      if (me.tag === 'quote') {
         w.sim.me = { tag: 'idle' }
         return
       }
       if (!mine || (mine.status.tag !== 'reserved' && mine.status.tag !== 'boarding')) return
       const trip = w.trips[mine.status.tripId]
-      mine.status = { tag: 'cancelled' }
+      mine.status = { tag: 'cancelled', fee: cancelFee(w.sim.fares[mine.request.id], w.now - mine.request.at, false, w.config) }
       leave(trip, [mine.request.id])
       if (trip.riderIds.length === 0) removeTrip(w, trip)
       return
@@ -127,7 +139,8 @@ function act(w: World, a: Action): void {
 /** until까지 일어날 일을 시각 순서대로 처리한다. tick 길이와 상관없이 각 일은 제 시각에 일어난다. */
 function advance(w: World, until: Min): void {
   for (;;) {
-    let t = w.sim.nextArrivalAt
+    const script = w.sim.scripted[0]
+    let t = Math.min(w.sim.nextArrivalAt, script?.at ?? Infinity)
     let next: Trip | null = null
     for (const trip of Object.values(w.trips)) {
       const due = dueAt(w, trip)
@@ -136,6 +149,7 @@ function advance(w: World, until: Min): void {
     if (t > until) break
     w.now = Math.max(w.now, t)
     if (next) stepTrip(w, next)
+    else if (script && script.at === t) spawnCompanion(w, w.sim.scripted.shift()!)
     else spawn(w)
   }
   w.now = until
@@ -145,7 +159,8 @@ function dueAt(w: World, trip: Trip): Min {
   const run = w.sim.runs[trip.id]
   switch (run.phase) {
     case 'waiting':
-      return startOf(w, trip)
+      if (!run.gathered) return closeAt(w.config, trip.departAt, walkers(w, trip))
+      return trip.vehicleId ? startOf(w, trip) : (run.retryAt ?? w.now)
     case 'boarding': // 다 타면 바로 떠난다
       return trip.riderIds.every((id) => w.riders[id].status.tag === 'onboard') ? w.now : run.deadline
     case 'riding':
@@ -157,9 +172,43 @@ function dueAt(w: World, trip: Trip): Min {
 
 function stepTrip(w: World, trip: Trip): void {
   const run = w.sim.runs[trip.id]
-  if (run.phase === 'waiting') startBoarding(w, trip)
+  if (run.phase === 'waiting' && !run.gathered) closeGather(w, trip, run)
+  else if (run.phase === 'waiting' && !trip.vehicleId) assignVehicle(w, trip, run)
+  else if (run.phase === 'waiting') startBoarding(w, trip)
   else if (run.phase === 'boarding') closeBoarding(w, trip)
   else if (run.phase === 'riding') dropNext(w, trip, run)
+}
+
+/** 모으기 마감. 최소 인원이 안 되면 모두 매칭 실패(요금 없음), 되면 걷기 시작 */
+function closeGather(w: World, trip: Trip, run: Extract<TripRun, { phase: 'waiting' }>): void {
+  const d = w.config.dispatch
+  const min = d.kind === 'gather' ? d.minRiders : 1
+  if (trip.riderIds.length >= min) {
+    run.gathered = true
+    if (!trip.vehicleId) assignVehicle(w, trip, run)
+    return
+  }
+  for (const id of trip.riderIds) w.riders[id].status = { tag: 'unmatched' }
+  leave(trip, [...trip.riderIds])
+  removeTrip(w, trip)
+}
+
+/** 출발이 정해진 운행에 가장 빨리 스팟에 올 수 있는 차를 붙인다. 다른 운행에 잡힌 차뿐이면 1분 뒤 다시 본다.
+ *  ponytail: 1분마다 다시 보기. 차가 많아지면 차가 풀리는 시각에 깨우는 방식으로 바꾼다 */
+function assignVehicle(w: World, trip: Trip, run: Extract<TripRun, { phase: 'waiting' }>): void {
+  const held = new Set(Object.values(w.trips).filter((t) => t.vehicleId && !t.departed).map((t) => t.vehicleId))
+  const approach = driveMin(driveKm(w.hotspot.center, trip.spot.pos, w.config), w.config)
+  let best: Vehicle | undefined
+  for (const v of Object.values(w.sim.vehicles)) if (!held.has(v.id) && (!best || v.freeAt < best.freeAt)) best = v
+  if (!best) {
+    run.retryAt = w.now + 1
+    return
+  }
+  const t0 = Math.max(w.now, best.freeAt)
+  best.legs.push({ from: w.hotspot.center, to: trip.spot.pos, t0, t1: t0 + approach, tripId: trip.id })
+  trip.vehicleId = best.id
+  run.vehicleAtSpot = t0 + approach
+  delete run.retryAt
 }
 
 /** 차가 스팟에 있고 다 걸어왔다. 가짜 승객은 노쇼가 아니면 바로 탄다. */
@@ -176,7 +225,7 @@ function startBoarding(w: World, trip: Trip): void {
 /** 마감(또는 전원 탑승). 안 탄 사람은 노쇼, 탄 사람만 태우고 떠난다. 아무도 없으면 운행을 없앤다. */
 function closeBoarding(w: World, trip: Trip): void {
   const missing = trip.riderIds.filter((id) => w.riders[id].status.tag !== 'onboard')
-  for (const id of missing) w.riders[id].status = { tag: 'noShow', tripId: trip.id }
+  for (const id of missing) w.riders[id].status = { tag: 'noShow', tripId: trip.id, fee: cancelFee(w.sim.fares[id], 0, true, w.config) }
   leave(trip, missing)
   if (trip.riderIds.length === 0) removeTrip(w, trip)
   else depart(w, trip)
@@ -196,9 +245,10 @@ function depart(w: World, trip: Trip): void {
   v.legs.push(...legs)
   v.freeAt = legs[legs.length - 1].t1
 
-  // 요금과 분담은 집까지 직선 거리 기준이라 견적과 영수증이 같다
-  const settlement = settle(trip.id, v.freeAt - t, trip.dropOrder.map((id, i) => {
-    const km = driveKm(trip.spot.pos, path[i + 1], cfg)
+  // 요금과 분담은 출발지 → 도착지 거리 기준이라 견적과 영수증이 같다
+  const settlement = settle(trip.id, v.freeAt - t, trip.dropOrder.map((id) => {
+    const q = w.riders[id].request
+    const km = driveKm(q.origin, q.dest.pos, cfg)
     return { id, km, soloTaxiFare: taxiFare(km, driveMin(km, cfg), t, cfg) }
   }), cfg)
   trip.departed = true
@@ -210,8 +260,9 @@ function depart(w: World, trip: Trip): void {
 
 function dropNext(w: World, trip: Trip, run: Riding): void {
   const { riderId, at } = run.drops[run.next]
-  const { km, fare, costShare, subsidy, soloTaxiFare } = run.settlement.riders[run.next]
-  w.riders[riderId].status = { tag: 'dropped', tripId: trip.id, at, receipt: { km, fare, costShare, subsidy, soloTaxiFare } }
+  const { id: _, ...money } = run.settlement.riders[run.next]
+  const receipt = { ...money, spotName: trip.spot.name, boardAt: run.departedAt, dropAt: at }
+  w.riders[riderId].status = { tag: 'dropped', tripId: trip.id, at, receipt }
   run.next++
   if (run.next < run.drops.length) return
   w.ledger.push(run.settlement)
@@ -226,6 +277,11 @@ function leave(trip: Trip, ids: string[]): void {
 /** 떠나지 않은 빈 운행을 없애고 차를 핫플로 돌려보낸다. */
 function removeTrip(w: World, trip: Trip): void {
   const v = w.sim.vehicles[trip.vehicleId]
+  if (!v) {
+    delete w.trips[trip.id]
+    delete w.sim.runs[trip.id]
+    return
+  }
   v.legs = v.legs.filter((l) => l.tripId !== trip.id || l.t0 < w.now)
   const last = v.legs.at(-1)
   if (last?.tripId === trip.id) {
@@ -248,6 +304,34 @@ export function posAt(legs: Leg[], t: Min, home: LatLng): LatLng {
     pos = l.to
   }
   return pos
+}
+
+/** 데모: 내 호출 뒤 모으는 시간 안에 동행 승객을 고르게 나눠 보낸다. 집은 내 도착지에서 300~900m 떨어진 곳 */
+function scheduleCompanions(w: World, me: { request: { origin: LatLng; dest: Place; at: Min }; status: { tag: string; tripId?: string } }): void {
+  const tripId = me.status.tripId
+  if (!tripId || w.sim.companions <= 0) return
+  const d = w.config.dispatch
+  const window = d.kind === 'gather' ? d.windowMin : 5
+  for (let i = 1; i <= w.sim.companions; i++) {
+    const r = 300 + 600 * rand(w)
+    const a = 2 * Math.PI * rand(w)
+    const o = 2 * Math.PI * rand(w)
+    w.sim.scripted.push({
+      at: w.now + (window * 0.8 * i) / (w.sim.companions + 1),
+      origin: offsetM(me.request.origin, 120 * Math.cos(o), 120 * Math.sin(o)),
+      dest: { name: `${me.request.dest.name} 근처`, pos: offsetM(me.request.dest.pos, r * Math.cos(a), r * Math.sin(a)) },
+      tripId,
+    })
+  }
+  w.sim.scripted.sort((x, y) => x.at - y.at)
+}
+
+/** 데모 동행 승객: 내 운행에 합류할 수 있으면 합류, 아니면 첫 제안 */
+function spawnCompanion(w: World, s: Sim['scripted'][number]): void {
+  w.sim.requests++
+  const plans = plan(w, s.origin, s.dest)
+  const p = plans.find((x) => x.proposal.tripId === s.tripId) ?? plans[0]
+  if (p) book(w, s.origin, s.dest, false, p)
 }
 
 function pickWeighted<T>(w: World, items: T[], weight: (x: T) => number): T | undefined {
@@ -278,16 +362,20 @@ function book(w: World, origin: LatLng, dest: Place, isMe: boolean, p: Plan): st
   let tripId = o.tripId
   if (tripId === null) {
     tripId = nextId(w, 't')
-    const v = w.sim.vehicles[p.vehicleId]
-    const t0 = Math.max(w.now, v.freeAt)
-    const t1 = t0 + driveMin(driveKm(w.hotspot.center, o.spot.pos, w.config), w.config)
-    v.legs.push({ from: w.hotspot.center, to: o.spot.pos, t0, t1, tripId })
-    w.trips[tripId] = { id: tripId, spot: o.spot, createdAt: w.now, departAt: p.tripDepartAt, vehicleId: v.id, riderIds: [], dropOrder: [], departed: false }
-    w.sim.runs[tripId] = { phase: 'waiting', vehicleAtSpot: t1 }
+    let atSpot = p.vehicleAtSpot
+    const v = w.sim.vehicles[p.vehicleId] // gather면 없음 (마감 때 붙임)
+    if (v) {
+      const t0 = Math.max(w.now, v.freeAt)
+      atSpot = t0 + driveMin(driveKm(w.hotspot.center, o.spot.pos, w.config), w.config)
+      v.legs.push({ from: w.hotspot.center, to: o.spot.pos, t0, t1: atSpot, tripId })
+    }
+    w.trips[tripId] = { id: tripId, spot: o.spot, createdAt: w.now, departAt: p.tripDepartAt, vehicleId: p.vehicleId, riderIds: [], dropOrder: [], departed: false }
+    w.sim.runs[tripId] = { phase: 'waiting', vehicleAtSpot: atSpot, gathered: w.config.dispatch.kind !== 'gather' }
   }
   const id = nextId(w, 'r')
   w.riders[id] = { request: { id, origin, dest, at: w.now }, status: { tag: 'reserved', tripId }, isMe }
   w.sim.quotes[id] = o.arriveAt
+  w.sim.fares[id] = o.fare
   const trip = w.trips[tripId]
   trip.riderIds.push(id)
   trip.dropOrder.splice(p.insertAt, 0, id)

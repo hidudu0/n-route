@@ -16,7 +16,8 @@ const SEEDS = [1, 2, 3]
 const START = 30 // 00:30
 const END = 240 // 04:00
 const DEMAND = 60 // 가정. scripts/score.ts 품질 보너스와 같은 값
-const FIXED_SLOT: DispatchRule = DEFAULT_CONFIG.dispatch
+const GATHER: DispatchRule = DEFAULT_CONFIG.dispatch // 확정안: 7분 모으고 최소 3명
+const FIXED_SLOT: DispatchRule = { kind: 'fixedSlot', everyMin: 10 } // 비교용
 const WHEN_FULL: DispatchRule = { kind: 'whenFull', minRiders: 4, maxWaitMin: 15 } // 가정. score.ts N3와 같은 값
 
 type Row = { label: string; over: Partial<Config> }
@@ -51,19 +52,21 @@ function table(rows: Row[]): string {
   })].join('\n')
 }
 
-const ruleName = (d: DispatchRule) => (d.kind === 'fixedSlot' ? `fixedSlot ${d.everyMin}분마다` : `whenFull ${d.minRiders}명 또는 ${d.maxWaitMin}분`)
-const RULES = [FIXED_SLOT, WHEN_FULL]
+const ruleName = (d: DispatchRule) => (d.kind === 'fixedSlot' ? `fixedSlot ${d.everyMin}분마다`
+  : d.kind === 'whenFull' ? `whenFull ${d.minRiders}명 또는 ${d.maxWaitMin}분` : `gather(확정) ${d.windowMin}분·최소 ${d.minRiders}명`)
+const RULES = [GATHER, FIXED_SLOT, WHEN_FULL]
 const base = DEFAULT_CONFIG
 
-const byWalk = RULES.flatMap((dispatch) => [3, 5, 7].map((maxWalkMin) => ({ label: `${ruleName(dispatch)}, 도보 ${maxWalkMin}분`, over: { dispatch, maxWalkMin } })))
+const byWalk = RULES.flatMap((dispatch) => [3, 3.75, 5, 7].map((maxWalkMin) => ({ label: `${ruleName(dispatch)}, 도보 ${maxWalkMin === 3.75 ? '3.75분(250m, 확정)' : `${maxWalkMin}분`}`, over: { dispatch, maxWalkMin } })))
 const byFleet = RULES.flatMap((dispatch) => [3, 6, 10, 20].map((fleetSize) => ({ label: `${ruleName(dispatch)}, 승합 ${fleetSize}대`, over: { dispatch, fleetSize } })))
-const byDemand = [40, 60, 120].map((demandPerHour) => ({ label: `수요 ${demandPerHour}명/시간`, over: { demandPerHour } }))
+const byDemand = [40, 60, 120, 300].map((demandPerHour) => ({ label: `수요 ${demandPerHour}명/시간`, over: { demandPerHour } }))
 
 const md = `# KPI 리포트 (scripts/kpi.ts가 만든다. 손으로 고치지 않는다)
 
 - 홍대입구, 00:30~04:00 하룻밤, 시드 ${SEEDS.join('·')} 평균. 기본값은 src/core/config.ts (${base.vehicleKind === 'van' ? '승합' : '택시'} ${base.fleetSize}대, 도보 한도 ${base.maxWalkMin}분)
 - 수요 ${DEMAND}명/시간은 가정이다 (채점기 품질 보너스와 같은 값). whenFull 4명·15분도 가정이다
-- 탑승 성사율 = 집에 내린 승객 ÷ (호출 − 노쇼). 포기한 호출도 분모에 들어간다
+- 탑승 성사율 = 집에 내린 승객 ÷ (호출 − 노쇼). 포기한 호출과 7분 안에 3명이 안 모인 호출(매칭 실패)도 분모에 들어간다
+- 확정안(gather) 손익분기 = 시간당 37,500원 ÷ 평균 요금. 06 최종안의 목표 6.3명과 같은 식
 - 호출→집 평균 = 호출 시각부터 집에 내린 시각까지, 내린 승객만
 - 승객 1명당 서울시 지원금 = (기사 교대 전체 지급액 − 승객 요금 합) ÷ 내린 승객. 빈 차로 기다린 시간도 들어간다
 - 기사 시간당 지급액 = 택시 시간당 수입 ${won(base.pricing.taxiRevenuePerHour)} × ${base.pricing.driverMultiplier}배 (교대 전체)

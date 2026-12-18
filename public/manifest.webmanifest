@@ -1,9 +1,9 @@
 {
-  "name": "N-ROUTE 심야 합승",
-  "short_name": "N-ROUTE",
+  "name": "Owly · 막차 끊겨도, Owly",
+  "short_name": "Owly",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#FFFFFF",
-  "theme_color": "#FFFFFF",
+  "background_color": "#0d0b33",
+  "theme_color": "#0d0b33",
   "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
 }

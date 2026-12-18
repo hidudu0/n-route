@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""N-ROUTE 시뮬레이터 데이터 빌드. 표준 라이브러리만 쓴다.
+"""Owly 시뮬레이터 데이터 빌드. 표준 라이브러리만 쓴다.
 
 실행: python3 app/scripts/build_data.py
 입력: analysis/raw/ (다운로드 캐시, git 밖), 작업 폴더의 .env (SEOUL_API_KEY), app/.env.local (KAKAO_REST_KEY)

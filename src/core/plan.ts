@@ -6,20 +6,32 @@ import { riderFare, taxiFare } from './money.ts'
 import type { LatLng, Min, Place, Proposal, Spot, Trip } from './types.ts'
 
 /** 제안 하나와, 그걸 예약할 때 필요한 값 */
-export type Plan = { proposal: Proposal; insertAt: number; vehicleId: string; tripDepartAt: Min }
+export type Plan = { proposal: Proposal; insertAt: number; vehicleId: string; tripDepartAt: Min; vehicleAtSpot: Min } // gather면 vehicleId = '' (마감 때 붙임)
 
-type Walker = { at: Min; walk: number } // 예약 시각, 스팟까지 걷는 분
+export type Walker = { at: Min; walk: number } // 예약 시각, 스팟까지 걷는 분
+
+/** gather 규칙에서 모으기가 끝나는 시각: departAt(첫 호출 + windowMin)과 자리가 다 찬 시각 중 이른 쪽 */
+export function closeAt(cfg: Config, departAt: Min, walkers: Walker[]): Min {
+  const seats = SEATS[cfg.vehicleKind]
+  const fullAt = walkers.length >= seats ? walkers.map((r) => r.at).sort((a, b) => a - b)[seats - 1] : Infinity
+  return Math.min(departAt, fullAt)
+}
 
 /** 탑승 시작 시각. fixedSlot은 departAt, whenFull은 minRiders가 찬 시각과 departAt 중 이른 쪽.
+ *  gather는 모으기가 끝나야 걷기 시작하므로 마감 + 가장 먼 사람의 도보 시간.
  *  어느 규칙이든 차가 스팟에 오고 마지막 예약자가 걸어올 때까지는 시작하지 않는다. */
 function boardStart(cfg: Config, departAt: Min, vehicleAtSpot: Min, walkers: Walker[]): Min {
   const d = cfg.dispatch
+  if (d.kind === 'gather') {
+    const c = closeAt(cfg, departAt, walkers)
+    return Math.max(c, vehicleAtSpot, ...walkers.map((r) => c + r.walk))
+  }
   const full = d.kind === 'whenFull' ? Math.max(1, d.minRiders) : Infinity
   const fullAt = walkers.length >= full ? walkers.map((r) => r.at).sort((a, b) => a - b)[full - 1] : Infinity
   return Math.max(Math.min(departAt, fullAt), vehicleAtSpot, ...walkers.map((r) => r.at + r.walk))
 }
 
-const walkers = (w: World, trip: Trip): Walker[] =>
+export const walkers = (w: World, trip: Trip): Walker[] =>
   trip.riderIds.map((id) => {
     const q = w.riders[id].request
     return { at: q.at, walk: walkMin(q.origin, trip.spot.pos, w.config) }
@@ -67,8 +79,15 @@ function newTrip(w: World, origin: LatLng) {
   }
   if (!spot) return null
 
-  const held = new Set(Object.values(w.trips).filter((t) => !t.departed).map((t) => t.vehicleId))
+  const d = cfg.dispatch
   const approach = driveMin(driveKm(w.hotspot.center, spot.pos, cfg), cfg)
+  if (d.kind === 'gather') {
+    // 모으는 동안은 차를 잡지 않는다. 마감에 3명 이상이면 그때 가장 빨리 오는 차를 붙인다 (world.ts assignVehicle). 여기 값은 견적
+    const departAt = w.now + d.windowMin
+    const atSpot = Math.min(...Object.values(w.sim.vehicles).map((v) => Math.max(departAt, v.freeAt))) + approach
+    return { spot, walk, vehicleId: '', atSpot, departAt }
+  }
+  const held = new Set(Object.values(w.trips).filter((t) => !t.departed).map((t) => t.vehicleId))
   let vehicleId = ''
   let atSpot = Infinity
   for (const v of Object.values(w.sim.vehicles)) {
@@ -77,7 +96,6 @@ function newTrip(w: World, origin: LatLng) {
   }
   if (!vehicleId) return null
 
-  const d = cfg.dispatch
   const departAt = d.kind === 'fixedSlot'
     ? Math.ceil(Math.max(w.now + walk + 1, atSpot) / d.everyMin) * d.everyMin
     : Math.max(w.now + walk + d.maxWaitMin, atSpot)
@@ -88,13 +106,13 @@ function newTrip(w: World, origin: LatLng) {
 export function plan(w: World, origin: LatLng, dest: Place): Plan[] {
   const cfg = w.config
   const seats = SEATS[cfg.vehicleKind]
-  const needed = cfg.dispatch.kind === 'whenFull' ? { needed: cfg.dispatch.minRiders } : {}
+  const needed = cfg.dispatch.kind === 'fixedSlot' ? {} : { needed: cfg.dispatch.minRiders }
   const plans: Plan[] = []
   const offer = (o: { tripId: string | null; spot: Spot; walk: number; joined: number; start: Min; routeKm: number } & Omit<Plan, 'proposal'>) => {
     const rideMin = driveMin(o.routeKm, cfg) // 도착 시각은 차가 실제로 도는 길로 센다
-    const km = driveKm(o.spot.pos, dest.pos, cfg) // 요금과 정산은 집까지 직선 거리. 합승해도 오르지 않는다
+    const km = driveKm(origin, dest.pos, cfg) // 요금과 정산은 내 출발지 → 도착지 거리 (확정). 합승해도 오르지 않는다
     plans.push({
-      insertAt: o.insertAt, vehicleId: o.vehicleId, tripDepartAt: o.tripDepartAt,
+      insertAt: o.insertAt, vehicleId: o.vehicleId, tripDepartAt: o.tripDepartAt, vehicleAtSpot: o.vehicleAtSpot,
       proposal: {
         tripId: o.tripId, spot: o.spot, walkMin: o.walk, departAt: o.start, joined: o.joined, seats, ...needed,
         rideMin, arriveAt: o.start + rideMin, km, fare: riderFare(km, cfg),
@@ -107,13 +125,14 @@ export function plan(w: World, origin: LatLng, dest: Place): Plan[] {
     const run = w.sim.runs[trip.id]
     if (run.phase !== 'waiting' || trip.riderIds.length >= seats) continue
     const walk = walkMin(origin, trip.spot.pos, cfg)
-    if (walk > cfg.maxWalkMin || w.now + walk > startOf(w, trip)) continue
+    if (walk > cfg.maxWalkMin) continue
+    if (cfg.dispatch.kind === 'gather' ? run.gathered : w.now + walk > startOf(w, trip)) continue // gather는 모으는 중에만 합류
     const start = boardStart(cfg, trip.departAt, run.vehicleAtSpot, [...walkers(w, trip), { at: w.now, walk }])
     const fit = cheapestInsert(w, trip, dest.pos, start)
     if (!fit) continue
     offer({
       tripId: trip.id, spot: trip.spot, walk, joined: trip.riderIds.length, start, routeKm: fit.km,
-      insertAt: fit.at, vehicleId: trip.vehicleId, tripDepartAt: trip.departAt,
+      insertAt: fit.at, vehicleId: trip.vehicleId, tripDepartAt: trip.departAt, vehicleAtSpot: run.vehicleAtSpot,
     })
   }
 
@@ -122,7 +141,7 @@ export function plan(w: World, origin: LatLng, dest: Place): Plan[] {
     const start = boardStart(cfg, fresh.departAt, fresh.atSpot, [{ at: w.now, walk: fresh.walk }])
     offer({
       tripId: null, spot: fresh.spot, walk: fresh.walk, joined: 0, start, routeKm: driveKm(fresh.spot.pos, dest.pos, cfg),
-      insertAt: 0, vehicleId: fresh.vehicleId, tripDepartAt: fresh.departAt,
+      insertAt: 0, vehicleId: fresh.vehicleId, tripDepartAt: fresh.departAt, vehicleAtSpot: fresh.atSpot,
     })
   }
 

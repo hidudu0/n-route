@@ -1,7 +1,9 @@
-# N-ROUTE
+# Owly
 
-막차가 끊긴 뒤 같은 방향으로 가는 귀가객을 만남 스팟에 모아 차 한 대로 집까지 태운다. 해커톤 시연용 웹앱이다.
-이 저장소에는 화면을 뺀 부분이 있다. 배차 core, 시뮬레이터 데이터, 카카오 어댑터, KPI 리포트.
+**막차 끊겨도, Owly.** 0~4시, 같은 방향 귀가객을 7~9인승 승합차에 모아 집 근처까지 데려다주는 심야 DRT. 2026 서울 야간경제 해커톤 팀 CRAVE.
+
+- 데모: https://n-route-eta.vercel.app
+- 이 저장소: 배차·정산 core, 시뮬레이터 데이터, 카카오 어댑터, KPI 리포트, 앱 껍데기(Vite + React)
 
 ## 실행법
 
@@ -36,11 +38,53 @@ python3 scripts/build_data.py   # src/data/*.json 다시 만들기 (docs/data.md
 | `api/route.ts` | 카카오 길찾기 프록시 |
 | `docs/` | 데이터 출처(`data.md`), 조사 결과(`research.md`), KPI 표(`kpi.md`) |
 
-## 요금 구조
+## 운영 규칙 (확정, `src/core/config.ts`)
 
-- 기사: 같은 시간 택시로 벌 돈 × 1.5. 택시 시간당 수입 25,000원(추론값, 근거는 `src/core/config.ts`)이라 교대 전체에 시간당 37,500원.
-- 승객: 만남 스팟에서 집까지 바로 갈 때 거리 × km당 400원, 100원 단위 반올림. 10km면 4,000원.
-- 서울시: 기사 지급액 − 승객 요금 합. 운행마다 거리 비율로 나눠 승객 1명당 지원금을 낸다.
+- 호출: 예약 없이 바로 호출. 같은 방향 사람을 최대 7분 모으고, 3명 이상이면 출발. 3명이 안 되면 매칭 실패(요금 없음).
+- 승차: 내 위치에서 250m 안 승차 지점(지하철 출구·편의점 앞). 차는 도착하고 2분 기다린다.
+- 묶는 기준: 누구의 차 안 시간도 15분 넘게 늘지 않는 사람끼리.
+- 취소·노쇼: 호출하고 1분 안 취소 무료, 그 뒤 요금의 50%, 노쇼 100%. 노쇼 3회면 이용 제한.
+- 차량: 7~9인승 승합(승객 8석), 첫 실증 홍대 3대.
+
+## 요금 구조 (확정)
+
+- 승객: 심야 택시의 1/3. 4km까지 3,000원, 그 뒤 1km마다 350원 (거리 요금은 100원 단위 반올림). 거리는 내 출발지 → 도착지. 3km 3,000원, 10km 5,100원, 홍대 평균 12.3km 5,900원.
+- 기사·운수사: 차량 1대 시간당 37,500원 (야간 택시 시간당 매출 25,000원 추론값 × 1.5, 차량·연료 포함).
+- 서울시: 기사 지급액 − 승객 요금 합. 차 1대가 시간당 약 6.3명을 태우면 지원 0원.
+
+## 화면 연결 (UI 개발자용)
+
+화면은 `src/core/index.ts`만 import 한다. 상태 하나(`World`)를 `reduce`로 바꾸고, `myView(world)`가 돌려주는 값 하나로 화면 하나를 그린다.
+
+```ts
+import { createWorld, reduce, myView, vehiclePins, spotPins } from './core/index.ts'
+import hotspots from './data/hotspots.json'
+import spots from './data/spots.hongdae.json'
+import destinations from './data/destinations.hongdae.json'
+
+let w = createWorld({ seed: 1, startAt: 60, hotspot: hotspots[0], spots, destinations, companions: 3 }) // 01:00, 데모 동행 3명
+w = reduce(w, { type: 'search', origin: { lat: 37.5566, lng: 126.9234 }, dest: { name: '연희동', pos: { lat: 37.5665, lng: 126.931 } } })
+w = reduce(w, { type: 'reserve' })          // "같이 탈 사람 찾기"
+setInterval(() => { w = reduce(w, { type: 'tick', dtMin: 0.5 }) }, 1000) // 1초 = 30초 빨리 감기
+```
+
+| `myView(w).tag` | 시안 장면 | 쓸 값 | 버튼 → action |
+|---|---|---|---|
+| `idle` | 1 호출 전 | – | 목적지 입력 → `search` |
+| `quote` | 1 요금 비교 | `fare`, `km`, `totalMin`, `taxi.fare`, `bus.fare` | 같이 탈 사람 찾기 → `reserve` |
+| `noService` | 250m 안 승차 지점·차 없음 | – | `reset` |
+| `searching` | 2 같이 갈 사람 찾기 | `elapsedSec` / `maxSec`(420), `found`, `needed`(3), `freeCancelSec` | 호출 취소 → `cancel` |
+| `walking` | 3 승차 지점까지 걷기 | `spot`, `distM`, `walkMin`, `vehicle`(번호판·기사, 배차 전 `null`), `vehicleInMin`, `leaveNow`, `cancelFee` | `cancel` |
+| `boarding` | 3 차 도착, 2분 안에 타기 | `secondsLeft`, `vehicle` | 탔어요 → `board` |
+| `onboard` | 4 타고 가기 | `riders`, `arriveAt`, `rideMin`, `stops[]`(board/drop, `me`, `done`) | – |
+| `arrived` | 5 하차·결제 | `receipt`(`fare` = `baseFare` + `distanceFare`, `km`, `spotName`, `boardAt`, `dropAt`, `soloTaxiFare`, `subsidy`) | 확인 → `reset` |
+| `unmatched` | 7분 안에 3명 안 모임 | `dest` | 다시 찾기 → `reset` 후 `search` |
+| `cancelled` | 취소·노쇼 | `reason`, `fee`, `noShows` | `reset` |
+| `blocked` | 노쇼 3회 | `noShows` | – |
+
+- 시각(`Min`)은 토요일 00:00부터 지난 분이다. 60 = 01:00. `arriveAt`, `boardAt` 같은 값을 시계로 바꿀 때 쓴다.
+- 지도: `vehiclePins(w)`는 차 위치, `spotPins(w)`는 모으는 중인 승차 지점. 실제 도로 경로는 `src/kakao`의 `getRoute(points)`.
+- `companions`는 데모용이다. 실제 운영 수요로 돌리려면 0으로 두고 `config.demandPerHour`를 쓴다.
 
 ## 데이터 출처와 수집 기간
 

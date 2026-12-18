@@ -25,11 +25,11 @@ export type World = {
 
 export type Action =
   | { type: 'tick'; dtMin: number } // 시계를 dtMin만큼 진행 (가짜 승객 생성, 출발, 하차, 노쇼 처리)
-  | { type: 'search'; origin: LatLng; dest: Place } // 나의 호출 → myView가 'choosing'
-  | { type: 'reserve'; optionIndex: number } // 제안 중 하나 예약 → 'reserved'
+  | { type: 'search'; origin: LatLng; dest: Place } // 출발지·도착지 입력 → myView 'quote' (요금 비교) 또는 'noService'
+  | { type: 'reserve'; optionIndex?: number } // "같이 탈 사람 찾기" → 'searching' (기본 0 = 가장 좋은 안)
   | { type: 'board' } // 차에 탐 → 'onboard'
-  | { type: 'cancel' } // 내 예약 취소 → 'cancelled'
-  | { type: 'reset' } // 도착·취소 화면에서 처음으로 → 'idle' (노쇼 횟수는 유지)
+  | { type: 'cancel' } // 호출 취소 → 'cancelled' (1분 안 무료, 그 뒤 50%)
+  | { type: 'reset' } // 도착·취소·매칭 실패 화면에서 처음으로 → 'idle' (노쇼 횟수는 유지)
 
 export type WorldInit = {
   seed: number
@@ -39,6 +39,7 @@ export type WorldInit = {
   destinations: DestinationPool
   config?: Partial<Config>
   fakeRiders?: boolean // 기본 true. false면 나 혼자만 있는 세계
+  companions?: number // 데모용. 내가 호출하면 모으는 시간 안에 같은 방향 가짜 승객을 이만큼 붙인다 (기본 0)
 }
 
 export type SpotPin = { spot: Spot; tripId: string; joined: number; seats: number; departAt: Min }
@@ -49,6 +50,7 @@ export type NightReport = {
   requests: number
   served: number // 집에 내린 승객
   noShows: number
+  unmatched: number // 7분 안에 최소 인원이 안 모여 못 탄 호출
   matchRate: number // served ÷ (requests − noShows)
   avgWalkMin: number
   avgWaitMin: number // 예약 → 출발
@@ -57,6 +59,8 @@ export type NightReport = {
   fareTotal: Won
   subsidyTotal: Won // driverPayTotal − fareTotal
   subsidyPerRider: Won
+  avgFare: Won
+  breakEvenRidersPerHour: number // 차 1대 시간당 이만큼 타면 지원 0원 (= 시간당 지급 ÷ 평균 요금)
 }
 
 // createWorld(init): World, reduce(world, action): World
@@ -64,5 +68,5 @@ export { createWorld, reduce } from './world.ts'
 // myView(world): MyView, spotPins(world): SpotPin[], vehiclePins(world): VehiclePin[], nightReport(world): NightReport
 export { myView, nightReport, spotPins, vehiclePins } from './view.ts'
 
-// 돈 계산: taxiFare(km, min, at, cfg), riderFare(km, cfg), driverPay(min, cfg), settle(tripId, driverMin, kms, cfg)
-export { driverPay, riderFare, settle, taxiFare } from './money.ts'
+// 돈 계산: taxiFare(km, min, at, cfg), riderFare(km, cfg), fareParts(km, cfg), cancelFee(fare, minSinceCall, noShow, cfg), driverPay(min, cfg), settle(tripId, driverMin, kms, cfg)
+export { cancelFee, driverPay, fareParts, riderFare, settle, taxiFare } from './money.ts'

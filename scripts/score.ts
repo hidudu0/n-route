@@ -57,12 +57,12 @@ const hong = hotspots?.[0]
 
 // 결정값은 채점기가 고정한다. 알고리즘만 점수를 바꿀 수 있다.
 const FIXED = {
-  vehicleKind: 'van', fleetSize: 3, dispatch: { kind: 'fixedSlot', everyMin: 10 }, maxWalkMin: 5,
-  walkKmh: 3.75, driveKmh: 30, detourFactor: 1.3, boardingGraceMin: 2, maxNoShows: 3,
-  maxDetourMin: 10, maxRideRatio: 1.5, demandPerHour: 60, noShowRate: 0.05,
+  vehicleKind: 'van', fleetSize: 3, dispatch: { kind: 'gather', windowMin: 7, minRiders: 3 }, maxWalkMin: 3.75,
+  walkKmh: 4, driveKmh: 30, detourFactor: 1.3, boardingGraceMin: 2, maxNoShows: 3,
+  maxDetourMin: 15, maxRideRatio: 1.5, demandPerHour: 60, noShowRate: 0.03,
 }
-const world = (over: object = {}, fakeRiders = true, seed = 1, startAt = 30) =>
-  core.createWorld({ seed, startAt, hotspot: hong, spots, destinations: dests, fakeRiders, config: { ...FIXED, ...over } })
+const world = (over: object = {}, fakeRiders = true, seed = 1, startAt = 30, companions = 0) =>
+  core.createWorld({ seed, startAt, hotspot: hong, spots, destinations: dests, fakeRiders, companions, config: { ...FIXED, ...over } })
 const tick = (w: unknown, n = 1) => { for (let i = 0; i < n; i++) w = core.reduce(w, { type: 'tick', dtMin: 1 }); return w }
 const runNight = (over: object = {}, seed = 1) => {
   let w = world(over, true, seed, 30)
@@ -104,9 +104,8 @@ await check('D3 destinations.hongdae.json: 비율 합 1, 구 10개 이상', () =
 })
 
 // ---- 돈 ----
-await check('M1 승객 요금 = 거리 비례, 기사 = 1.5배', () => {
-  assert(core.riderFare(10, cfg) === Math.round(10 * cfg.pricing.riderWonPerKm / cfg.pricing.roundWon) * cfg.pricing.roundWon, 'riderFare(10)')
-  assert(core.riderFare(5, cfg) * 2 === core.riderFare(10, cfg), '거리 비례 아님')
+await check('M1 승객 요금 = 4km까지 3,000원 + 1km마다 350원, 기사 = 1.5배', () => {
+  assert(core.riderFare(3, cfg) === 3000 && core.riderFare(10, cfg) === 5100 && core.riderFare(12.3, cfg) === 5900, 'riderFare 확정 요금표')
   assert(core.driverPay(60, cfg) === Math.round(cfg.pricing.driverMultiplier * cfg.pricing.taxiRevenuePerHour), 'driverPay(60)')
 })
 await check('M2 택시 요금: 01:00 기본요금에 심야할증, 거리 늘면 안 줄어듦', () => {
@@ -122,37 +121,36 @@ await check('M3 정산 불변식: 기사 = 승객 요금 + 서울시 지원', ()
 })
 
 // ---- 승객 흐름 ----
-await check('F1 호출 → 제안 → 예약 → 탑승 → 도착', () => {
-  let w = world({}, false, 1, 65)
+await check('F1 호출 → 요금 비교 → 같이 갈 사람 찾기 → 걷기 → 탑승 → 도착', () => {
+  let w = world({}, false, 1, 65, 3)
   assert(core.myView(w).tag === 'idle', '처음이 idle 아님')
   w = core.reduce(w, { type: 'search', origin: hong.center, dest: farHome() })
-  const v = core.myView(w)
-  assert(v.tag === 'choosing' && v.options.length >= 1 && v.options.length <= 3, `제안 ${v.tag}`)
-  for (const o of v.options) {
-    assert(o.walkMin <= FIXED.maxWalkMin + 1e-9, `도보 ${o.walkMin}분`)
-    assert(o.fare === core.riderFare(o.km, cfg) || o.fare === core.riderFare(o.km, { ...cfg, ...FIXED }), '제안 요금')
-  }
-  w = core.reduce(w, { type: 'reserve', optionIndex: 0 })
-  assert(core.myView(w).tag === 'reserved', '예약 안 됨')
-  for (let i = 0; i < 60 && core.myView(w).tag === 'reserved'; i++) w = tick(w)
+  const q = core.myView(w)
+  assert(q.tag === 'quote', `요금 비교 ${q.tag}`)
+  assert(q.fare === core.riderFare(q.km, cfg) && q.fare < q.taxi.fare, '견적 요금')
+  w = core.reduce(w, { type: 'reserve' })
+  assert(core.myView(w).tag === 'searching', '찾기 안 됨')
+  for (let i = 0; i < 60 && core.myView(w).tag !== 'boarding'; i++) w = tick(w)
   assert(core.myView(w).tag === 'boarding', `탑승 대기 안 옴: ${core.myView(w).tag}`)
   w = core.reduce(w, { type: 'board' })
   assert(core.myView(w).tag === 'onboard', '탑승 안 됨')
   for (let i = 0; i < 120 && core.myView(w).tag === 'onboard'; i++) w = tick(w)
   const a = core.myView(w)
   assert(a.tag === 'arrived', `도착 안 함: ${a.tag}`)
+  assert(a.receipt.fare === q.fare, '견적과 영수증이 다름')
   assert(a.receipt.subsidy === a.receipt.costShare - a.receipt.fare, '영수증 불일치')
   assert(a.receipt.fare < a.receipt.soloTaxiFare, '혼자 택시보다 비쌈')
 })
 await check('F2 노쇼 3회면 차단', () => {
-  let w = world({}, false, 2, 65)
+  let w = world({}, false, 2, 65, 3)
   for (let n = 0; n < 3; n++) {
     w = core.reduce(w, { type: 'search', origin: hong.center, dest: farHome() })
-    w = core.reduce(w, { type: 'reserve', optionIndex: 0 })
+    w = core.reduce(w, { type: 'reserve' })
     for (let i = 0; i < 90 && core.myView(w).tag !== 'cancelled'; i++) w = tick(w)
     const v = core.myView(w)
-    assert(v.tag === 'cancelled' && v.reason === 'noShow', `${n + 1}번째 노쇼 처리 안 됨: ${v.tag}`)
+    assert(v.tag === 'cancelled' && v.reason === 'noShow' && v.fee > 0, `${n + 1}번째 노쇼 처리 안 됨: ${v.tag}`)
     w = core.reduce(w, { type: 'reset' })
+    w = tick(w, 60)
   }
   w = core.reduce(w, { type: 'search', origin: hong.center, dest: farHome() })
   assert(core.myView(w).tag === 'blocked', '차단 안 됨')
@@ -171,7 +169,7 @@ await check('N1 승합 하룻밤: 정원·정산·리포트', () => {
   night = runNight()
   const rep = core.nightReport(night)
   assert(night.ledger.length > 0, '운행 0건')
-  for (const s of night.ledger) { assert(s.riders.length <= 12, '정원 초과'); ledgerOk(s) }
+  for (const s of night.ledger) { assert(s.riders.length <= 8, '정원 초과'); ledgerOk(s) }
   for (const k of Object.keys(rep)) assert(Number.isFinite(rep[k]), `${k} 숫자 아님`)
   assert(rep.subsidyTotal === rep.driverPayTotal - rep.fareTotal, '리포트 지원금')
   return `운행 ${night.ledger.length}건, 승객 ${rep.served}명`
@@ -181,9 +179,11 @@ await check('N2 택시 4인승이면 4명 넘게 안 태움', () => {
   assert(w.ledger.length > 0, '운행 0건')
   for (const s of w.ledger) assert(s.riders.length <= 4, '4명 초과')
 })
-await check('N3 whenFull 규칙도 돈다', () => {
-  const w = runNight({ dispatch: { kind: 'whenFull', minRiders: 4, maxWaitMin: 15 } })
-  assert(w.ledger.length > 0, '운행 0건')
+await check('N3 비교용 fixedSlot·whenFull 규칙도 돈다', () => {
+  for (const dispatch of [{ kind: 'whenFull', minRiders: 4, maxWaitMin: 15 }, { kind: 'fixedSlot', everyMin: 10 }]) {
+    const w = runNight({ dispatch })
+    assert(w.ledger.length > 0, `${dispatch.kind} 운행 0건`)
+  }
 })
 await check('N4 수요 120/시간 하룻밤 2초 안', () => {
   const t = performance.now(); runNight({ demandPerHour: 120 }); const ms = performance.now() - t
