@@ -2,10 +2,10 @@
 """N-ROUTE 시뮬레이터 데이터 빌드. 표준 라이브러리만 쓴다.
 
 실행: python3 app/scripts/build_data.py
-입력: analysis/raw/ (다운로드 캐시, git 밖), 작업 폴더의 .env (SEOUL_API_KEY)
+입력: analysis/raw/ (다운로드 캐시, git 밖), 작업 폴더의 .env (SEOUL_API_KEY), app/.env.local (KAKAO_REST_KEY)
 출력: app/src/data/{hotspots,destinations.<id>,spots.hongdae,meta}.json
 
-없는 캐시는 내려받는다 (서울 열린데이터광장 API, OSM Overpass, 대도시권 생활인구 월 파일).
+없는 캐시는 내려받는다 (서울 열린데이터광장 API, 카카오 로컬 API, OSM Overpass, 대도시권 생활인구 월 파일).
 각 데이터셋의 OA 번호·제공기관·기간은 아래 INPUTS와 app/docs/data.md.
 """
 import csv
@@ -199,6 +199,51 @@ def overpass(query, cache_name):
     sys.exit("Overpass 응답을 못 받았다")
 
 
+def kakao_key():
+    for line in open(os.path.join(APP, ".env.local")):
+        if line.startswith("KAKAO_REST_KEY="):
+            return line.strip().split("=", 1)[1]
+    sys.exit("app/.env.local 에 KAKAO_REST_KEY 가 없다")
+
+
+def kakao_stores(center, cache_name):
+    """카카오 로컬 카테고리 검색(CS2 편의점)으로 center 둘레 SPOT_RADIUS_M 정사각형 안 편의점을 전부 받는다.
+    한 질의는 45개까지만 주므로, 45개를 넘는 칸은 4등분해서 다시 묻는다. 응답 전체를 캐시."""
+    cache = os.path.join(RAW, cache_name)
+    if os.path.exists(cache):
+        return json.load(open(cache))
+    key = kakao_key()
+    dlat = SPOT_RADIUS_M / 111_320
+    dlng = SPOT_RADIUS_M / (111_320 * math.cos(math.radians(center[0])))
+    found = {}
+
+    def get(rect, page):
+        url = ("https://dapi.kakao.com/v2/local/search/category.json?category_group_code=CS2&size=15"
+               f"&page={page}&rect={rect[1]:.6f},{rect[0]:.6f},{rect[3]:.6f},{rect[2]:.6f}")
+        return json.load(urlopen(Request(url, headers={"Authorization": f"KakaoAK {key}"}), timeout=30))
+
+    def walk(rect):  # rect = (lat1, lng1, lat2, lng2)
+        first = get(rect, 1)
+        if first["meta"]["total_count"] > 45:
+            mla, mlo = (rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2
+            for r in ((rect[0], rect[1], mla, mlo), (rect[0], mlo, mla, rect[3]),
+                      (mla, rect[1], rect[2], mlo), (mla, mlo, rect[2], rect[3])):
+                walk(r)
+            return
+        docs, page, meta = first["documents"], 1, first["meta"]
+        while not meta["is_end"]:
+            page += 1
+            res = get(rect, page)
+            docs, meta = docs + res["documents"], res["meta"]
+        for d in docs:
+            found[d["id"]] = d
+
+    walk((center[0] - dlat, center[1] - dlng, center[0] + dlat, center[1] + dlng))
+    res = {"documents": sorted(found.values(), key=lambda d: d["id"]), "_fetchedAt": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    json.dump(res, open(cache, "w"), ensure_ascii=False)
+    return res
+
+
 def od_ct_zip():
     """대도시권 생활인구 11월 월 파일 (약 440MB). 없으면 받는다."""
     path = os.path.join(RAW, "od_ct", "250_ORGN_CT_202611.zip")
@@ -332,14 +377,26 @@ def spot_candidates(osm, center):
             m = re.match(r"^(.+?역)\s*(\d+(?:-\d+)?)\s*번\s*출구$", t.get("description:ko") or t.get("description") or "")
             name, prio, h24 = (f"{m[1]} {m[2]}번 출구", 0, False) if m else (None, 0, False)
         else:
-            name = store_name(t)
-            h24 = t.get("opening_hours", "").strip() == "24/7"
-            prio = 1 if h24 else 2
+            continue  # 편의점은 카카오에서 받는다 (kakao_store_candidates)
         if not name:
             skipped += 1
             continue
         out.append({"id": f"osm-{e['type'][0]}{e['id']}", "name": name, "pos": pos, "prio": prio, "h24": h24})
     return out, skipped
+
+
+def kakao_store_candidates(kakao, osm, center):
+    """카카오 편의점. 카카오는 영업시간을 주지 않아서, 30m 안에 opening_hours=24/7 인 OSM 편의점이 있으면 24시로 본다"""
+    osm24 = [osm_pos(e) for e in osm["elements"]
+             if e["tags"].get("shop") == "convenience" and e["tags"].get("opening_hours", "").strip() == "24/7"]
+    out = []
+    for d in kakao["documents"]:
+        pos = (float(d["y"]), float(d["x"]))
+        if dist_m(center, pos) > SPOT_RADIUS_M:
+            continue
+        h24 = any(dist_m(pos, p) <= 30 for p in osm24)
+        out.append({"id": f"kakao-{d['id']}", "name": d["place_name"] + " 앞", "pos": pos, "prio": 1 if h24 else 2, "h24": h24})
+    return out
 
 
 def thin(cands, center):
@@ -492,7 +549,9 @@ def main():
                    f'way(around:{SPOT_RADIUS_M},{la:.5f},{lo:.5f})["shop"="convenience"];'
                    f'node(around:{SPOT_RADIUS_M},{la:.5f},{lo:.5f})["railway"="subway_entrance"];);out center tags;',
                    f"osm_spots_{la:.4f}_{lo:.4f}.json")
-    cands, skipped = spot_candidates(osm, hd["center"])
+    kakao = kakao_stores(hd["center"], f"kakao_cs2_{la:.4f}_{lo:.4f}.json")
+    exits, skipped = spot_candidates(osm, hd["center"])
+    cands = exits + kakao_store_candidates(kakao, osm, hd["center"])
     kept, gap = thin(cands, hd["center"])
     kept.sort(key=lambda s: dist_m(hd["center"], s["pos"]))
     fac = safety_facilities()
@@ -512,7 +571,7 @@ def main():
             "method": "OA-22851(서울 거주자 구별) 금·토 밤 01~03시 합. extraVsWeekday = 금·토 밤 일평균 − 수·목 밤(BASELINE) 일평균, 0 미만은 0 (앱 share에 씀. 5% 미만이면 전체 체류자 비율). 서울 밖 비율 = OA-22850 같은 시간대의 서울(11000) 외 거주지 합 / 전체",
             "cellsWeightDays": list(RESIDENCE_DAYS), "baselineDays": list(BASELINE_OD_DAYS), "walkHomeM": WALK_HOME_M, "minCellPop": MIN_CELL_POP,
             "perHotspot": meta_hot},
-        "spots": {"osmEndpoint": osm["_endpoint"], "osmBase": osm.get("osm3s", {}).get("timestamp_osm_base"),
+        "spots": {"source": "지하철 출구 = OSM, 편의점 = 카카오 로컬 카테고리 검색(CS2), 24시 여부 = OSM opening_hours 30m 매칭", "kakaoFetchedAt": kakao["_fetchedAt"], "kakaoStores": len(kakao["documents"]), "osmEndpoint": osm["_endpoint"], "osmBase": osm.get("osm3s", {}).get("timestamp_osm_base"),
                   "candidates": len(cands), "skippedNoName": skipped, "dedupeM": DEDUPE_M, "storeGapM": gap, "count": len(spots),
                   "safetyM": SAFETY_M, "tagCount": tag_count,
                   "safetyNote": "안심귀갓길 안전시설물(OA-21696)만 쓴다. safeRoute = 시설 아무거나 50m 안, streetlight = 보안등(305), cctv = CCTV(302). 이 데이터는 안심귀갓길 362곳만 담는다"},
